@@ -260,6 +260,77 @@ def _round_bucket(round_1: int, pick_in_round: int) -> tuple[float, tuple[float,
     }.get(round_1, (0.50, (1.50, 100), 5))
 
 
+# "QB is due" push (round 1 only). A QB is due once the pick number reaches his
+# consensus BigBoardRank; teams with a round 1 QB need then push for him.
+_QB_DUE_DRAFT_CHANCE: float = 0.25      # on the clock: take him outright
+_QB_DUE_TRADE_UP_FLOOR: float = 0.25    # min trade-up chance, x _distance_multiplier
+_QB_DUE_M_UP_MULT: float = 1.10         # min covet multiplier on M_up
+# Second chance to trade down after the normal roll says no, for QB deals only:
+# (max pick in round, chance), first match wins.
+_QB_ONLY_TRADE_DOWN_CHANCE: list[tuple[int, float]] = [
+    (5, 0.40), (10, 0.35), (20, 0.30), (32, 0.30),
+]
+
+
+def _due_qb(state: dict[str, Any], gm: dict[str, Any],
+            pick: dict[str, Any]) -> dict[str, Any] | None:
+    """Return the best undrafted QB if he's due at ``pick`` and ``gm``'s team
+    has a round 1 QB need, else None."""
+    if pick.get("round") != 1 or gm.get("TeamIndex") is None:
+        return None
+    overall = pick.get("overall") or pick.get("pick_in_round") or 0
+    qb = min((p for p in state["big_board"]["players"]
+              if p.get("position") == "QB" and not p.get("drafted")
+              and p.get("BigBoardRank")),
+             key=lambda p: p["BigBoardRank"], default=None)
+    if qb is None or qb["BigBoardRank"] > overall:
+        return None
+    # A team at its QB draft cap can't take him.
+    cfg = state.get("max_per_position_group") or {}
+    grp = cfg.get("pos_to_group", {}).get("QB")
+    drafted = state.get("team_pos_group_counts", {}).get(gm["TeamName"], {}).get(grp, 0)
+    if drafted >= cfg.get("max_per_group", {}).get(grp, 999):
+        return None
+    _, (win_min, win_max), _ = _round_bucket(1, pick.get("pick_in_round", 1))
+    needs = _get_needs(state, gm["TeamName"], int(gm["TeamIndex"]))
+    if any(n["position"] == "QB" and win_min < n["weight"] <= win_max for n in needs):
+        return qb
+    return None
+
+
+def _qb_need_reach(round_1: int, pick_in_round: int) -> int:
+    """Players deep a team with a round 1 QB need may look for a QB.
+
+    Extends the normal reach_limit (2-3 in round 1) for QBs only. Returns 0
+    outside round 1, where QBs use the normal reach like everyone else.
+    """
+    if round_1 != 1:
+        return 0
+    if pick_in_round <= 5:
+        return 3
+    if pick_in_round <= 16:
+        return 4
+    return 5
+
+
+# Round 1 QB priority: chance a QB-needy team takes a QB within
+# `_qb_need_reach` over the other need player it would otherwise pick.
+# (max TrueWeight, chance), first match wins.
+_QB_PRIORITY_CHANCE: list[tuple[float, float]] = [
+    (3.0, 0.25), (3.5, 0.50), (float("inf"), 0.75),
+]
+# Scales that chance by how many spots lower the QB sits on the team's own
+# board: (max gap, multiplier), first match wins. Beyond the last tier -> 0.
+_QB_PRIORITY_RANK_GAP: list[tuple[int, float]] = [(3, 1.0), (6, 2 / 3), (9, 1 / 3)]
+
+
+def _qb_priority_chance(qb_weight: float, rank_gap: int) -> float:
+    """Chance (0-1) that a needed QB jumps a need player ranked above him."""
+    base = next(c for max_w, c in _QB_PRIORITY_CHANCE if qb_weight <= max_w)
+    return base * next((m for max_gap, m in _QB_PRIORITY_RANK_GAP
+                        if rank_gap <= max_gap), 0.0)
+
+
 def sim_pick(state: dict[str, Any], team_name: str) -> dict[str, Any]:
     """Decide what ``team_name`` does with their current pick.
 
@@ -349,6 +420,13 @@ def sim_pick(state: dict[str, Any], team_name: str) -> dict[str, Any]:
             return _make_select(player, f"BPA ({pos} skipped — not a need)")
         return _make_select(player, rationale)
 
+    # A needed QB who has reached his consensus rank gets a shot before the
+    # normal BPA/need roll. `available` check respects the position group cap.
+    due_qb = _due_qb(state, gm, current_pick)
+    if (due_qb is not None and due_qb in available
+            and random.random() < _QB_DUE_DRAFT_CHANCE):
+        return _make_select(due_qb, "need (QB due)")
+
     if random.random() < bpa_prob:
         return _bpa("BPA")
 
@@ -360,6 +438,23 @@ def sim_pick(state: dict[str, Any], team_name: str) -> dict[str, Any]:
          if POSITION_GROUPS.get(p.get("position"), p.get("position")) in eligible),
         None,
     )
+
+    # Round 1 QB need: look a little deeper for a QB. With no other need in
+    # the normal reach he's the pick; otherwise he has a chance to jump the
+    # other need player, unless the team ranks that player much higher.
+    if "QB" in eligible and (need_pick is None or need_pick.get("position") != "QB"):
+        qb = next(
+            (p for p in available[:_qb_need_reach(round_1, pick_in_round)]
+             if p.get("position") == "QB"),
+            None,
+        )
+        if qb is not None and need_pick is None:
+            need_pick = qb
+        elif qb is not None:
+            qb_weight = max(n["weight"] for n in needs if n["position"] == "QB")
+            rank_gap = board.index(qb["Player_ID"]) - board.index(need_pick["Player_ID"])
+            if random.random() < _qb_priority_chance(qb_weight, rank_gap):
+                return _make_select(qb, "need (QB priority)")
 
     if need_pick is None:
         return _bpa("BPA (no need match in reach)")
@@ -571,6 +666,9 @@ def _covet_multiplier(state: dict[str, Any], gm: dict[str, Any], pick: dict[str,
             base = base ** 3
         elif pos_group in ("OT", "WR", "EDGE"):
             base = base ** 2
+
+    if _due_qb(state, gm, pick) is not None:
+        base = max(base, _QB_DUE_M_UP_MULT)
 
     return base
 
@@ -874,6 +972,8 @@ def _trade_up_probability(state: dict[str, Any], gm: dict[str, Any], target_pick
          target gets `_MULTI_FIRST_WILLINGNESS_MULT`, and part of its second
          first's value counts toward the distance multiplier (component 3).
     Final result clamped to [0.1%, 50%] — trade-up willingness is the rarer event.
+    When a QB is due (`_due_qb`) the result is at least `_QB_DUE_TRADE_UP_FLOOR`
+    × the distance multiplier, even where the non-premium dampener would block.
 
     motivation_player_id: when set (Force QB Trade path), bypasses BPA/need
     lookups and uses this specific player for both slide components. The non-
@@ -942,6 +1042,8 @@ def _trade_up_probability(state: dict[str, Any], gm: dict[str, Any], target_pick
             return 0.50
         return 0.75
 
+    qb_is_due = _due_qb(state, gm, target_pick) is not None
+
     non_prem_mult = 1.0
     if round_1 == 1 and bpa:
         bpa_grp = POSITION_GROUPS.get(bpa.get("position", ""), bpa.get("position", ""))
@@ -978,12 +1080,12 @@ def _trade_up_probability(state: dict[str, Any], gm: dict[str, Any], target_pick
             # for BPA and one for top eligible need, both applied.
             if not bpa_premium:
                 factor = _non_prem_factor()
-                if factor == 0.0:
+                if factor == 0.0 and not qb_is_due:
                     return 0.0
                 non_prem_mult *= factor
             if top_need is not None and not need_premium:
                 factor = _non_prem_factor()
-                if factor == 0.0:
+                if factor == 0.0 and not qb_is_due:
                     return 0.0
                 non_prem_mult *= factor
 
@@ -1051,7 +1153,8 @@ def _trade_up_probability(state: dict[str, Any], gm: dict[str, Any], target_pick
     trait = max(1, min(5, int(gm.get("TradeUp") or 3)))
     gm_multiplier = {1: 0.85, 2: 0.925, 3: 1.0, 4: 1.075, 5: 1.15}[trait]
     round_mod = _round_modifier_up(round_1)
-    return max(0.001, min(0.50,
+    qb_due_floor = _QB_DUE_TRADE_UP_FLOOR * distance_mult if qb_is_due else 0.0
+    return max(0.001, qb_due_floor, min(0.50,
         (bpa_prob + need_prob + qb_need_boost) * gm_multiplier * distance_mult * portfolio_mult
         * round_mod * non_prem_mult * multi_first_mult))
 
@@ -1528,6 +1631,28 @@ def generate_trade_offers_for_pick(state: dict[str, Any], pick: dict[str, Any],
 
     offers.sort(key=_sort_key)
     return offers
+
+
+def generate_qb_only_trade_offers(state: dict[str, Any], pick: dict[str, Any],
+                                  m_down: float) -> list[dict[str, Any]]:
+    """Second chance to trade down in round 1, open only to QB-needy teams.
+
+    Called after the on-clock CPU team's normal willingness roll says no. When
+    a QB is due and the on-clock team doesn't need one, rolls
+    ``_QB_ONLY_TRADE_DOWN_CHANCE`` and returns the offers from teams he's due
+    for. Each offer carries ``qb_player_id``: the buyer must draft that QB.
+    """
+    due = {g["TeamName"]: qb for g in state["gm_info"]
+           if g.get("TeamName") and (qb := _due_qb(state, g, pick)) is not None}
+    if not due or pick.get("current_team") in due:
+        return []
+    chance = next((c for max_pick, c in _QB_ONLY_TRADE_DOWN_CHANCE
+                   if pick.get("pick_in_round", 1) <= max_pick), 0.0)
+    if random.random() >= chance:
+        return []
+    return [{**o, "qb_player_id": due[o["from_team"]]["Player_ID"]}
+            for o in generate_trade_offers_for_pick(state, pick, m_down)
+            if o["from_team"] in due]
 
 
 def attempt_user_trade_up(state: dict[str, Any], target_pick: dict[str, Any],

@@ -1063,6 +1063,11 @@ class DraftSession:
             logic.generate_trade_offers_for_pick(snap, pick_dict, self._trade_down_m_down)
             if self._trade_down_willing else []
         )
+        # Not willing in general, but may still listen to a team moving up for a
+        # QB. _trade_down_willing stays False so user offers are still declined.
+        if not self._trade_down_willing:
+            self._pending_trade_offers = logic.generate_qb_only_trade_offers(
+                snap, pick_dict, self._trade_down_m_down)
         self._pending_offers_for_overall = pick.overall
 
     def _best_qualifying_cpu_offer(self) -> dict[str, Any] | None:
@@ -1119,6 +1124,7 @@ class DraftSession:
             return {"ok": False, "error": "draft_complete"}
 
         trade_event: dict[str, Any] | None = None
+        locked_qb_id: Any = None  # set when a QB-only trade executes
         # Skip the auto-trade phase if this pick was just acquired via a
         # user-accepted trade — the new owner must select a player. Other
         # picks involved in the trade can still be traded later when they
@@ -1129,9 +1135,14 @@ class DraftSession:
             best_offer = self._best_qualifying_cpu_offer()
             if best_offer:
                 trade_event = self._execute_cpu_trade(best_offer)
+                locked_qb_id = best_offer.get("qb_player_id")
 
         team = pick.current_team  # may have changed after trade
-        decision = logic.sim_pick(self._snapshot_for_logic(), team)
+        locked_qb = self._find_player(locked_qb_id) if locked_qb_id is not None else None
+        if locked_qb is not None:
+            decision = logic._make_select(locked_qb, "need (QB trade-up)")
+        else:
+            decision = logic.sim_pick(self._snapshot_for_logic(), team)
         if decision.get("outcome") == "select":
             player = self._find_player(decision["player_id"])
             if player is None:
