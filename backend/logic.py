@@ -268,7 +268,7 @@ _QB_DUE_M_UP_MULT: float = 1.10         # min covet multiplier on M_up
 # Second chance to trade down after the normal roll says no, for QB deals only:
 # (max pick in round, chance), first match wins.
 _QB_ONLY_TRADE_DOWN_CHANCE: list[tuple[int, float]] = [
-    (5, 0.40), (10, 0.35), (20, 0.30), (32, 0.30),
+    (2, 0.05), (5, 0.75), (10, 0.50), (32, 0.25),
 ]
 
 
@@ -1762,6 +1762,110 @@ def generate_force_qb_offers(
                 }
 
     return {"result": "no_deal", "attempts": max_attempts}
+
+
+# "Find Round 1 QB Trade Team" odds. Each factor maps to a multiplier through a
+# tier table: (minimum value, multiplier), first match wins.
+_QB_FINDER_CLOSENESS: list[tuple[float, float]] = [   # top pick / on-clock pick value
+    (0.85, 1.25), (0.70, 1.125), (0.50, 1.0), (0.30, 0.875), (0.0, 0.75)]
+_QB_FINDER_CAPITAL: list[tuple[float, float]] = [     # 3 best assets / on-clock pick value
+    (2.0, 1.25), (1.6, 1.125), (1.3, 1.0), (1.0, 0.875), (0.0, 0.75)]
+_QB_FINDER_NEED: list[tuple[float, float]] = [        # QB need TrueWeight
+    (4.0, 1.25), (3.5, 1.125), (3.0, 1.0), (2.75, 0.875), (0.0, 0.75)]
+_QB_FINDER_QB_SPOT: list[tuple[float, float]] = [     # pick number - QB's board rank
+    (3, 1.25), (0, 1.125), (-5, 1.0), (-10, 0.875), (float("-inf"), 0.75)]
+_QB_FINDER_RISK: list[tuple[float, float]] = [        # QB-needy teams picking sooner
+    (4, 1.5), (3, 1.375), (2, 1.25), (1, 1.125), (0, 1.0)]
+_QB_FINDER_GM_TRAIT: dict[int, float] = {1: 0.75, 2: 0.875, 3: 1.0, 4: 1.125, 5: 1.25}
+_QB_FINDER_CANT_AFFORD_MULT: float = 0.25             # those 3 assets don't cover the pick
+
+
+def rank_qb_trade_teams(state: dict[str, Any], pick: dict[str, Any]) -> list[dict[str, Any]]:
+    """Return the CPU teams that might trade up to ``pick`` for a QB, with odds.
+
+    Round 1 only. Read-only: suggests a buyer for a manual trade and never
+    builds or applies one. Eligible teams have a round 1 QB need, a pick later
+    this year to offer, and room for a QB. Each team's score is the product of
+    the six ``_QB_FINDER_*`` factors; ``odds`` is its share of the total.
+    Sorted by odds, best first.
+    """
+    target_val = pick_value(pick, state["pick_values"]) if pick else 0.0
+    if not pick or pick.get("round") != 1 or target_val <= 0:
+        return []
+
+    def tier(value: float, table: list[tuple[float, float]]) -> float:
+        return next(mult for floor, mult in table if value >= floor)
+
+    def val(p: dict[str, Any]) -> float:
+        return pick_value(p, state["pick_values"])
+
+    overall = pick["overall"]
+    _, (win_min, win_max), _ = _round_bucket(1, pick.get("pick_in_round", 1))
+    cfg = state.get("max_per_position_group") or {}
+    qb_group = cfg.get("pos_to_group", {}).get("QB")
+    qb_cap = cfg.get("max_per_group", {}).get(qb_group, 999)
+    players = {p.get("Player_ID"): p for p in state["big_board"]["players"]}
+
+    # Every QB-needy team except the one on the clock, the user's included:
+    # the user can't be suggested but can still take the QB first.
+    needy: dict[str, dict[str, Any]] = {}
+    for gm in state["gm_info"]:
+        team = gm.get("TeamName")
+        if not team or team == pick.get("current_team") or gm.get("TeamIndex") is None:
+            continue
+        weight = max((n["weight"] for n in _get_needs(state, team, int(gm["TeamIndex"]))
+                      if n["position"] == "QB" and win_min < n["weight"] <= win_max),
+                     default=None)
+        picks = [p for p in state.get("remaining_picks", [])
+                 if p.get("current_team") == team and p["overall"] > overall]
+        drafted = state.get("team_pos_group_counts", {}).get(team, {}).get(qb_group, 0)
+        if weight is None or not picks or drafted >= qb_cap:
+            continue
+        needy[team] = {"gm": gm, "weight": weight,
+                       "picks": sorted(picks, key=val, reverse=True),
+                       "next": min(p["overall"] for p in picks)}
+
+    out: list[dict[str, Any]] = []
+    for team, info in needy.items():
+        if team == state.get("user_team"):
+            continue
+        board = state.get("team_boards", {}).get(team, [])
+        qb_rank, qb = next(
+            ((i + 1, players[pid]) for i, pid in enumerate(board)
+             if pid in players and players[pid].get("position") == "QB"
+             and not players[pid].get("drafted")), (None, None))
+        if qb is None:
+            continue
+        future = max((p for p in state.get("future_picks", [])
+                      if p.get("current_team") == team), key=val, default=None)
+        assets = info["picks"][:2] + ([future] if future else [])
+        capital = sum(val(p) for p in assets) / target_val
+        rivals = sum(1 for other, o in needy.items()
+                     if other != team and o["next"] < info["next"])
+        trait = max(1, min(5, int(info["gm"].get("TradeUp") or 3)))
+        factors = {
+            "closeness": tier(val(info["picks"][0]) / target_val, _QB_FINDER_CLOSENESS),
+            "capital": tier(capital, _QB_FINDER_CAPITAL),
+            "need": tier(info["weight"], _QB_FINDER_NEED),
+            "qb": tier(overall - qb_rank, _QB_FINDER_QB_SPOT),
+            "risk": tier(rivals, _QB_FINDER_RISK),
+            "gm": _QB_FINDER_GM_TRAIT[trait],
+        }
+        score = 1.0
+        for mult in factors.values():
+            score *= mult
+        can_afford = capital >= 1.0
+        if not can_afford:
+            score *= _QB_FINDER_CANT_AFFORD_MULT
+        out.append({"team": team, "score": score, "factors": factors,
+                    "can_afford": can_afford, "qb": qb, "assets": assets,
+                    "next_pick": info["next"]})
+
+    total = sum(t["score"] for t in out)
+    for t in out:
+        t["odds"] = t["score"] / total
+    out.sort(key=lambda t: -t["odds"])
+    return out
 
 
 def generate_force_trade_offer(

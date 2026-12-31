@@ -473,21 +473,26 @@ class DraftSession:
                 },
             }
 
-    def force_qb_trade(self) -> dict[str, Any]:
-        """Force the current on-clock pick to trade to a QB-needy CPU team.
+    def force_qb_trade_preview(self) -> dict[str, Any]:
+        """Find a deal sending the on-clock pick to a QB-needy CPU team.
 
         Eligible teams must have a QB need whose TrueWeight exceeds the current
         round's need_window_min. Trade-up willingness is re-rolled each attempt
-        (up to 15); m_down is fixed for the full run. On success the winning
-        team's top-board QB is automatically drafted.
+        (up to 15); m_down is fixed for the full run. The winning team's
+        top-board QB is pinned as the player they would draft.
+
+        Like ``force_trade_preview`` this **mutates no draft state**: the deal
+        shares the ``_pending_force_trade`` slot and is applied only by
+        ``accept_force_trade``.
 
         Returns:
           {"ok": True, "result": "user_on_clock"}  — user's pick, can't force
           {"ok": True, "result": "no_eligible_teams"}
           {"ok": True, "result": "no_deal", "attempts": N}
-          {"ok": True, "result": "trade_completed", "trade": {...}, "player": {...}}
+          {"ok": True, "result": "offer", "trade": {...}, "player": {...}}
         """
         with self.lock:
+            self._pending_force_trade = None
             pick = self.current_pick()
             if pick is None:
                 return {"ok": False, "error": "draft_complete"}
@@ -495,61 +500,102 @@ class DraftSession:
                 return {"ok": True, "result": "user_on_clock",
                         "message": "Your team is on the clock — use the Trade Hub to manage your pick."}
 
-            snap = self._snapshot_for_logic()
-            pick_dict = _pick_to_dict(pick)
-            result = logic.generate_force_qb_offers(snap, pick_dict)
-
+            result = logic.generate_force_qb_offers(self._snapshot_for_logic(),
+                                                    _pick_to_dict(pick))
             if result["result"] != "offer":
                 return {"ok": True, "result": result["result"],
                         "attempts": result.get("attempts", 0)}
-
-            offer = result["offer"]
-            trading_down = pick.current_team
-            trading_up = offer["from_team"]
-
-            offered_records = [self._pick_by_overall[p["overall"]]
-                               for p in offer["offered_picks"]
-                               if p["overall"] in self._pick_by_overall]
-            return_records = [self._pick_by_overall[p["overall"]]
-                              for p in offer.get("return_picks", [])
-                              if p["overall"] in self._pick_by_overall]
-
-            self._apply_trade(pick, offered_records, trading_down, trading_up, "AI",
-                              return_picks=return_records)
-            self._events_since_trade_per_team[trading_down] = 0
-            self._clear_pending_offers()
-
-            qb = result["player"]
-            if qb is None:
+            if result["player"] is None:
                 return {"ok": False, "error": "qb_not_found"}
+            return self._store_force_preview(
+                "qb", pick, result["offer"], result["player"],
+                "force_qb_trade", result["attempts"])
 
-            current = self.current_pick()  # still the same overall, now owned by trading_up
-            self._record_selection(current, qb, rationale="force_qb_trade")
-            self._advance()
+    def find_qb_trade_team(self) -> dict[str, Any]:
+        """Randomly suggest a team to trade up to the current pick for a QB.
 
+        Round 1 only. Weighted by ``logic.rank_qb_trade_teams``. Changes no
+        draft state and builds no trade — the user makes the deal by hand in
+        Two-Team Trade.
+
+        ``result`` is one of: "not_round_1", "must_select", "no_teams", "team".
+        """
+        with self.lock:
+            pick = self.current_pick()
+            if pick is None:
+                return {"ok": False, "error": "draft_complete"}
+            if pick.round_1 != 1:
+                return {"ok": True, "result": "not_round_1"}
+            if pick.overall == self._pick_must_select:
+                return {"ok": True, "result": "must_select"}
+            teams = logic.rank_qb_trade_teams(self._snapshot_for_logic(),
+                                              _pick_to_dict(pick))
+            if not teams:
+                return {"ok": True, "result": "no_teams"}
+            chosen = random.choices(teams, weights=[t["odds"] for t in teams])[0]
             return {
                 "ok": True,
-                "result": "trade_completed",
-                "trade": {
-                    "trading_up": trading_up,
-                    "trading_down": trading_down,
-                    "offered_picks": offer["offered_picks"],
-                    "return_picks": offer.get("return_picks", []),
-                    "target_pick": offer["target_pick"],
-                    "offer_value": offer["offer_value"],
-                    "return_value": offer.get("return_value", 0),
-                    "target_value": offer["target_value"],
-                },
-                "player": {
-                    "player_id": qb.get("Player_ID"),
-                    "name": f"{qb.get('FirstName', '')} {qb.get('LastName', '')}".strip(),
-                    "position": qb.get("position"),
-                    "college": qb.get("college"),
-                    "college_logo": qb.get("college_logo"),
-                },
-                "attempts": result["attempts"],
-                "eligible_teams": result.get("eligible_teams", []),
+                "result": "team",
+                "overall": pick.overall,
+                "on_clock_team": pick.current_team,
+                "team": chosen["team"],
+                "teams": [{
+                    "team": t["team"],
+                    "odds": round(t["odds"], 4),
+                    "factors": t["factors"],
+                    "can_afford": t["can_afford"],
+                    "next_pick": t["next_pick"],
+                    "assets": t["assets"],
+                    "qb": {
+                        "player_id": t["qb"].get("Player_ID"),
+                        "name": f"{t['qb'].get('FirstName', '')} {t['qb'].get('LastName', '')}".strip(),
+                        "college": t["qb"].get("college"),
+                    },
+                } for t in teams],
             }
+
+    def _store_force_preview(self, kind: str, pick: PickRecord,
+                             offer: dict[str, Any], player: dict[str, Any],
+                             rationale: str | None, attempts: int) -> dict[str, Any]:
+        """Pin a previewed force deal for ``accept_force_trade`` and return the
+        preview payload. Caller MUST hold ``self.lock``.
+
+        ``kind`` ("trade" or "qb") records which tab rolled it, so one tab can
+        never accept a deal the other tab has since replaced.
+        """
+        trading_down = pick.current_team
+        trading_up = offer["from_team"]
+        self._pending_force_trade = {
+            "kind": kind,
+            "overall": pick.overall,
+            "trading_down": trading_down,
+            "trading_up": trading_up,
+            "offer": offer,
+            "player_id": player.get("Player_ID"),
+            "rationale": rationale,
+        }
+        return {
+            "ok": True,
+            "result": "offer",
+            "attempts": attempts,
+            "trade": {
+                "trading_up": trading_up,
+                "trading_down": trading_down,
+                "offered_picks": offer["offered_picks"],
+                "return_picks": offer.get("return_picks", []),
+                "target_pick": offer["target_pick"],
+                "offer_value": offer["offer_value"],
+                "return_value": offer.get("return_value", 0),
+                "target_value": offer["target_value"],
+            },
+            "player": {
+                "player_id": player.get("Player_ID"),
+                "name": f"{player.get('FirstName', '')} {player.get('LastName', '')}".strip(),
+                "position": player.get("position"),
+                "college": player.get("college"),
+                "college_logo": player.get("college_logo"),
+            },
+        }
 
     def force_trade_preview(self) -> dict[str, Any]:
         """Force the on-clock CPU team to shop their pick and preview the deal.
@@ -594,44 +640,15 @@ class DraftSession:
                 return {"ok": True, "result": "no_deal",
                         "attempts": result.get("attempts", 0)}
 
-            offer = result["offer"]
-            trading_down = pick.current_team
-            trading_up = offer["from_team"]
+            return self._store_force_preview(
+                "trade", pick, result["offer"], player,
+                result.get("rationale"), result["attempts"])
 
-            self._pending_force_trade = {
-                "overall": pick.overall,
-                "trading_down": trading_down,
-                "trading_up": trading_up,
-                "offer": offer,
-                "player_id": player.get("Player_ID"),
-                "rationale": result.get("rationale"),
-            }
+    def accept_force_trade(self, kind: str = "trade") -> dict[str, Any]:
+        """Apply the pending force preview and draft the pinned player.
 
-            return {
-                "ok": True,
-                "result": "offer",
-                "attempts": result["attempts"],
-                "trade": {
-                    "trading_up": trading_up,
-                    "trading_down": trading_down,
-                    "offered_picks": offer["offered_picks"],
-                    "return_picks": offer.get("return_picks", []),
-                    "target_pick": offer["target_pick"],
-                    "offer_value": offer["offer_value"],
-                    "return_value": offer.get("return_value", 0),
-                    "target_value": offer["target_value"],
-                },
-                "player": {
-                    "player_id": player.get("Player_ID"),
-                    "name": f"{player.get('FirstName', '')} {player.get('LastName', '')}".strip(),
-                    "position": player.get("position"),
-                    "college": player.get("college"),
-                    "college_logo": player.get("college_logo"),
-                },
-            }
-
-    def accept_force_trade(self) -> dict[str, Any]:
-        """Apply the pending Force Trade preview and draft the pinned player.
+        Serves both Force Trade (``kind="trade"``) and Force QB Trade
+        (``kind="qb"``); a kind that doesn't match the pending deal is stale.
 
         Revalidates everything the preview assumed before mutating: the same
         pick is still on the clock with the same owner, every offered/return
@@ -646,6 +663,9 @@ class DraftSession:
 
             def _stale() -> dict[str, Any]:
                 self._pending_force_trade = None
+                return {"ok": True, "result": "stale"}
+
+            if kind != pending["kind"]:
                 return {"ok": True, "result": "stale"}
 
             pick = self.current_pick()
