@@ -785,6 +785,19 @@ def api_force_qb_trade_preview():
     return jsonify(result)
 
 
+@app.post("/api/trade/find-qb-team")
+def api_find_qb_trade_team():
+    """Suggest a team to trade up to the on-clock round 1 pick for a QB.
+    Trades nothing — the user makes the deal in Two-Team Trade."""
+    sess, err = _require_session()
+    if err:
+        return err
+    result = sess.find_qb_trade_team()
+    if not result.get("ok"):
+        return jsonify(result), 400
+    return jsonify(result)
+
+
 @app.post("/api/trade/force")
 def api_force_trade_preview():
     """Force the on-clock CPU team to shop their pick. Applies nothing —

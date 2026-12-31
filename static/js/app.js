@@ -1320,6 +1320,9 @@ async function openTradeHub() {
       <button class="trade-hub-tab${tradeHubState.tab === 'force-qb' ? ' active' : ''}" data-th-tab="force-qb">
         Force QB Trade
       </button>
+      <button class="trade-hub-tab${tradeHubState.tab === 'find-qb' ? ' active' : ''}" data-th-tab="find-qb">
+        Find Round 1 QB Trade Team
+      </button>
     </div>
     <div id="trade-hub-body" class="mt-3"></div>
   `;
@@ -1350,6 +1353,10 @@ async function renderTradeHubTab() {
   }
   if (tradeHubState.tab === 'force-qb') {
     renderForceQbTab(body);
+    return;
+  }
+  if (tradeHubState.tab === 'find-qb') {
+    renderFindQbTeamTab(body);
     return;
   }
   // 'user' tab — original behavior.
@@ -1828,6 +1835,142 @@ async function executeForceQbTrade() {
   setForceTradePreview(res, 'qb');
   resultDiv.innerHTML = renderForceTradePreview(res);
   wireForceTradePreviewButtons();
+}
+
+// ---------- Find Round 1 QB Trade Team tab ----------
+
+// Last suggestion, pinned to the pick (and owner) it was rolled for.
+const findQbState = { result: null };
+
+const FIND_QB_FACTORS = [
+  ['closeness', 'Close', 'Value of their top pick vs. this pick'],
+  ['capital', 'Capital', 'Top two picks this year + top pick next year vs. this pick'],
+  ['need', 'Need', 'How badly they need a QB'],
+  ['qb', 'QB', 'Where the QB sits on their board vs. this pick'],
+  ['risk', 'Risk', 'QB-needy teams picking before them'],
+  ['gm', 'GM', "GM's trade-up trait"],
+];
+
+function renderFindQbTeamTab(body) {
+  const c = state.session?.current_pick;
+  if (!c) {
+    body.innerHTML = '<div class="text-sm text-slate-400">Draft is complete — no live picks.</div>';
+    return;
+  }
+  if (c.round !== 1) {
+    body.innerHTML = '<div class="text-sm text-slate-400">This tool is only for Round 1.</div>';
+    return;
+  }
+  const r = findQbState.result;
+  if (r && (r.overall !== c.overall || r.on_clock_team !== c.current_team)) {
+    findQbState.result = null;
+  }
+  body.innerHTML = `
+    <div class="space-y-4">
+      <div>
+        <div class="card-eyebrow mb-1">On the Clock</div>
+        <div class="text-sm text-slate-300">${escapeHtml(c.current_team)} · ${roundPickLabel(c)} · pick #${c.draft_slot ?? c.overall}</div>
+      </div>
+      <div class="text-xs text-slate-400 leading-relaxed">
+        Randomly picks a team that needs a QB in Round 1 to trade up to this
+        pick. No trade is made — use Set Up Trade to build the deal yourself,
+        then draft the QB for them.
+      </div>
+      <button id="find-qb-btn" class="primary-btn mt-1">${findQbState.result ? 'Roll Again' : 'Find Team'}</button>
+      <div id="find-qb-result">${findQbState.result ? renderFindQbResult(findQbState.result) : ''}</div>
+    </div>
+  `;
+  document.getElementById('find-qb-btn').addEventListener('click', executeFindQbTeam);
+  document.getElementById('find-qb-setup')?.addEventListener('click', setUpFoundQbTrade);
+}
+
+function renderFindQbResult(res) {
+  const pick = res.teams.find(t => t.team === res.team);
+  const logoMap = buildTeamLogoMap();
+  const logo = (team, size) => logoMap[team]
+    ? `<img src="${logoMap[team]}" class="${size} object-contain flex-shrink-0" onerror="this.style.display='none'">` : '';
+  const allPicks = [...(state.board || []), ...(state.futurePicks || [])];
+  const pct = odds => (odds * 100).toFixed(odds < 0.1 ? 1 : 0) + '%';
+  const assetRows = pick.assets.map(p => {
+    const val = allPicks.find(b => b.overall === p.overall)?.value;
+    const ny = p.year_offset
+      ? ' <span class="text-[9px] font-semibold text-amber-400 border border-amber-700 rounded px-1">NY</span>' : '';
+    return `<div class="flex items-center justify-between py-0.5 text-xs">
+      <span>${roundPickLabel(p)}${ny}</span>
+      <span class="font-mono text-accent-400 ml-3">${val != null ? val.toLocaleString() : '—'}</span>
+    </div>`;
+  }).join('');
+  const rows = res.teams.map(t => `
+    <tr class="${t.team === res.team ? 'text-white font-semibold' : 'text-slate-400'}">
+      <td class="py-1 pr-2"><span class="flex items-center gap-2">${logo(t.team, 'w-5 h-5')}${escapeHtml(t.team)}${
+        t.can_afford ? '' : ' <span class="text-[10px] font-normal text-amber-400" title="Their top picks do not cover this pick\'s value, so their odds are cut to a quarter">short on value</span>'}</span></td>
+      ${FIND_QB_FACTORS.map(([k]) => `<td class="py-1 px-2 text-right font-mono">${+t.factors[k].toFixed(3)}x</td>`).join('')}
+      <td class="py-1 pl-2 text-right font-mono text-accent-400">${pct(t.odds)}</td>
+    </tr>`).join('');
+  return `
+    <div class="border border-ink-700 rounded-lg p-3 mt-3 bg-ink-950 space-y-3">
+      <div class="flex items-center gap-3">
+        ${logo(res.team, 'w-10 h-10')}
+        <div>
+          <div class="font-semibold text-white">${escapeHtml(res.team)}</div>
+          <div class="text-xs text-slate-400">${pct(pick.odds)} chance · would want
+            <span class="text-white font-semibold">${escapeHtml(pick.qb.name)}</span> · QB${
+              pick.qb.college ? ` · ${escapeHtml(pick.qb.college)}` : ''}</div>
+        </div>
+      </div>
+      <div>
+        <div class="text-[10px] uppercase text-slate-500 mb-1">Top picks to offer</div>
+        <div class="border border-ink-700 rounded p-2 bg-ink-900 divide-y divide-ink-800">${assetRows}</div>
+      </div>
+      <button id="find-qb-setup" class="primary-btn">Set Up Trade</button>
+      <div class="border-t border-ink-800 pt-2 overflow-x-auto">
+        <table class="w-full text-xs">
+          <thead><tr class="text-[10px] uppercase text-slate-500">
+            <th class="text-left font-normal pr-2">Eligible teams</th>
+            ${FIND_QB_FACTORS.map(([, label, tip]) => `<th class="text-right font-normal px-2" title="${escapeHtml(tip)}">${label}</th>`).join('')}
+            <th class="text-right font-normal pl-2">Odds</th>
+          </tr></thead>
+          <tbody>${rows}</tbody>
+        </table>
+      </div>
+    </div>
+  `;
+}
+
+async function executeFindQbTeam() {
+  const btn = document.getElementById('find-qb-btn');
+  const resultDiv = document.getElementById('find-qb-result');
+  if (!btn || !resultDiv) return;
+  btn.disabled = true;
+  findQbState.result = null;
+  const res = await api.post('/api/trade/find-qb-team', {}).catch(() => ({ ok: false }));
+  if (res.ok && res.result === 'team') {
+    findQbState.result = res;
+    // Skip the re-render if the user switched tabs while waiting.
+    if (tradeHubState.tab === 'find-qb') renderTradeHubTab();
+    return;
+  }
+  btn.disabled = false;
+  btn.textContent = 'Find Team';
+  const messages = {
+    not_round_1: 'This tool is only for Round 1.',
+    must_select: 'This pick was just traded, so it has to be used before it can be traded again.',
+    no_teams: 'No other team has a Round 1 QB need right now.',
+  };
+  resultDiv.innerHTML = `<div class="text-sm text-slate-400 mt-2">${
+    (res.ok && messages[res.result]) || 'Error — could not find a team.'}</div>`;
+}
+
+// Opens Two-Team Trade with both teams and the on-clock pick filled in.
+function setUpFoundQbTrade() {
+  const res = findQbState.result;
+  if (!res) return;
+  manualTradeState.teamA = res.team;
+  manualTradeState.teamB = res.on_clock_team;
+  manualTradeState.selectedA.clear();
+  manualTradeState.selectedB.clear();
+  manualTradeState.selectedB.add(res.overall);
+  document.querySelector('[data-th-tab="manual"]')?.click();
 }
 
 // ---------- Two-Team (manual) trade form ----------

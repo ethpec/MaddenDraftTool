@@ -526,7 +526,7 @@ they later come on the clock.
 all cleared in `_advance()` alongside pending offers.
 
 ### 5b. Trade Hub — tabs and incoming offers table
-Trade Hub now has four tabs (persisted in `tradeHubState.tab`):
+Trade Hub now has five tabs (persisted in `tradeHubState.tab`):
 
 - **Your Trade** (original flow) — when user is on the clock: "Incoming
   Offers" table + propose-a-trade form. When an AI is on the clock:
@@ -561,6 +561,17 @@ Trade Hub now has four tabs (persisted in `tradeHubState.tab`):
   `_pending_force_trade` slot; its `kind` ("trade" / "qb") must match the
   `kind` sent to accept, or the deal is `stale`. Disabled when the user's
   team is on the clock (shows a message instead).
+
+- **Find Round 1 QB Trade Team** — suggests a buyer and **never trades**.
+  `POST /api/trade/find-qb-team` → `DraftSession.find_qb_trade_team` draws one
+  CPU team, weighted by `logic.rank_qb_trade_teams`: eligible teams have a round
+  1 QB need and a later pick this year (not the on-clock or user team), and the
+  score multiplies six `_QB_FINDER_*` tier tables — closeness, capital (top two
+  picks this year + top pick next year), QB need, the QB's spot on their board,
+  rival QB-needy teams picking sooner, and the `TradeUp` trait. Teams whose
+  capital is below the pick's value are cut to 0.25×. **Set Up Trade** opens
+  Two-Team Trade with both teams and the on-clock pick filled in; the user
+  drafts the QB manually afterwards. The UI shows multipliers, not `TrueWeight`.
 
 The "Incoming Offers" table shows one row per CPU offer with: Team, You
 Receive, You Send, **Net Value** (offered − sent, gold/red), and **Net
@@ -782,6 +793,7 @@ GET  /api/trade/down-offers              AI offers for user's pick (only valid w
 POST /api/trade/up                       { target_overall, offered_overalls }
 POST /api/trade/accept-offer             { from_team } — user accepts a cached AI trade-up offer
 POST /api/trade/force-qb                 Preview a trade of the on-clock CPU pick to a QB-needy team — PREVIEW ONLY, mutates nothing
+POST /api/trade/find-qb-team             Suggest a round 1 team to trade up for a QB (weighted random; trades nothing)
 POST /api/trade/force                    Force the on-clock CPU team to shop their pick — PREVIEW ONLY, mutates nothing
 POST /api/trade/force/accept             { kind: "trade" | "qb" } — apply the pending Force Trade / Force QB preview + draft the pinned player (revalidates; may return "stale")
 POST /api/trade/force/decline            Drop the pending Force Trade preview (no side effects)

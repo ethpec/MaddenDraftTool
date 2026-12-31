@@ -511,6 +511,49 @@ class DraftSession:
                 "qb", pick, result["offer"], result["player"],
                 "force_qb_trade", result["attempts"])
 
+    def find_qb_trade_team(self) -> dict[str, Any]:
+        """Randomly suggest a team to trade up to the current pick for a QB.
+
+        Round 1 only. Weighted by ``logic.rank_qb_trade_teams``. Changes no
+        draft state and builds no trade — the user makes the deal by hand in
+        Two-Team Trade.
+
+        ``result`` is one of: "not_round_1", "must_select", "no_teams", "team".
+        """
+        with self.lock:
+            pick = self.current_pick()
+            if pick is None:
+                return {"ok": False, "error": "draft_complete"}
+            if pick.round_1 != 1:
+                return {"ok": True, "result": "not_round_1"}
+            if pick.overall == self._pick_must_select:
+                return {"ok": True, "result": "must_select"}
+            teams = logic.rank_qb_trade_teams(self._snapshot_for_logic(),
+                                              _pick_to_dict(pick))
+            if not teams:
+                return {"ok": True, "result": "no_teams"}
+            chosen = random.choices(teams, weights=[t["odds"] for t in teams])[0]
+            return {
+                "ok": True,
+                "result": "team",
+                "overall": pick.overall,
+                "on_clock_team": pick.current_team,
+                "team": chosen["team"],
+                "teams": [{
+                    "team": t["team"],
+                    "odds": round(t["odds"], 4),
+                    "factors": t["factors"],
+                    "can_afford": t["can_afford"],
+                    "next_pick": t["next_pick"],
+                    "assets": t["assets"],
+                    "qb": {
+                        "player_id": t["qb"].get("Player_ID"),
+                        "name": f"{t['qb'].get('FirstName', '')} {t['qb'].get('LastName', '')}".strip(),
+                        "college": t["qb"].get("college"),
+                    },
+                } for t in teams],
+            }
+
     def _store_force_preview(self, kind: str, pick: PickRecord,
                              offer: dict[str, Any], player: dict[str, Any],
                              rationale: str | None, attempts: int) -> dict[str, Any]:
