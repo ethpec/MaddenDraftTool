@@ -140,7 +140,18 @@ Implemented:
   `compute_team_needs` output to weights within `[need_window_min,
   need_window_max]` for the current round; it then scans the top
   `reach_limit` players on the team's board for a match. If no match
-  is found within reach, falls back to BPA. Rounds 1–2 special case:
+  is found within reach, falls back to BPA — except that a team with a
+  round 1 QB need first looks deeper for a QB (`_qb_need_reach`: top 3 at
+  picks 1-5, top 4 at 6-16, top 5 at 17-32). If another need is within the
+  normal reach, that QB can still jump it (`_qb_priority_chance`): 25% / 50% /
+  75% for QB `TrueWeight` ≤ 3.0 / ≤ 3.5 / higher, scaled by how many spots
+  lower the QB is on the team's original board (1-3 full, 4-6 two thirds, 7-9
+  one third, 10+ never). Round 1 only. **QB is due** (`_due_qb`, round 1
+  only): once the pick number reaches the best remaining QB's consensus
+  `BigBoardRank`, teams with a round 1 QB need take him 25% of the time before
+  the BPA/need roll, have a trade-up chance of at least 25% ×
+  `_distance_multiplier`, and get at least 1.10× from `_covet_multiplier`
+  (`_QB_DUE_*` constants). Rounds 1–2 special case:
   skips QB via BPA if QB is not a current need. Before any BPA/need
   logic runs, the available player list is filtered to remove players
   whose **position group cap** has been reached for that team (see
@@ -469,6 +480,14 @@ When a CPU pick is simmed (`_sim_one_locked`):
    target + return picks + offered picks (bidirectional) and appends a
    `TradeRecord` before `sim_pick` chooses the player.
 5. The sim response includes a `"trade"` key with the summary; the UI toasts it.
+
+**QB-only second chance (round 1).** If the willingness roll fails, a QB is due
+(`_due_qb`) and the on-clock CPU team doesn't need one,
+`logic.generate_qb_only_trade_offers` rolls again (`_QB_ONLY_TRADE_DOWN_CHANCE`:
+picks 1-5 40%, 6-10 35%, 11-32 30%) and keeps only offers from teams he's due
+for. Those offers carry `qb_player_id`, and `_sim_one_locked` then drafts that
+QB instead of calling `sim_pick`. `_trade_down_willing` stays False, so user
+trade-up offers are still declined. Normal trade-ups are not locked to the QB.
 
 When the user submits a trade-up offer (`submit_user_trade_up`):
 - For the current on-clock pick, `_ensure_pending_offers()` is called first;
