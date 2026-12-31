@@ -40,7 +40,7 @@ _NON_PREMIUM_POSITIONS: frozenset[str] = frozenset({
 
 # trait 1–5 -> probability of skipping all non-premium positions in R1.
 _NON_PREMIUM_R1_SKIP: dict[int, float] = {
-    1: 0.75, 2: 0.50, 3: 0.33, 4: 0.10, 5: 0.0,
+    1: 0.66, 2: 0.33, 3: 0.15, 4: 0.05, 5: 0.0,
 }
 
 # Character penalty applied to noisy_rank in compute_team_big_board.
@@ -49,8 +49,8 @@ _NON_PREMIUM_R1_SKIP: dict[int, float] = {
 # 9999 = effectively off-board.
 _CHAR_PENALTY: dict[int, list[int]] = {
     60: [0, 0, 0, 0, 0],
-    75: [0, 1, 3, 5, 16],
-    90: [0, 2, 6, 10, 9999],
+    75: [0, 1, 2, 4, 16],
+    90: [0, 2, 4, 8, 9999],
 }
 
 
@@ -125,6 +125,43 @@ def _get_needs(state: dict[str, Any], team_name: str, team_index: int) -> list[d
     return needs
 
 
+# QB1 succession rules. Only used with age-based QB1 rows (QB1AgeWeights tab).
+# An "heir" is a backup QB young and good enough that the starter's age stops
+# mattering; the starter is then graded as if he were _QB_PRIME_AGE.
+_QB_HEIR_MAX_AGE: int = 25
+_QB_HEIR_MIN_OVR: int = 70
+_QB_PRIME_AGE: int = 25
+_QB_SETTLED_MAX_ROUND: int = 2  # QB drafted this early this year -> no QB1 need
+# A backup this good and not too old is a second starter: the QB1 weight is
+# capped below the R1 need window (> 2.50) but inside R2's (> 2.00), so QB can't
+# be a round 1 need but stays open in rounds 2-3. See `_round_bucket`.
+_QB_SECOND_STARTER_MIN_OVR: int = 70
+_QB_SECOND_STARTER_MAX_AGE: int = 33
+_QB_SECOND_STARTER_WEIGHT_CAP: float = 2.25
+
+
+def _qb1_age_for_needs(qbs: list[tuple[int, int | None, int | None]]) -> int | None:
+    """Return the age to grade a team's QB1 at, or None if QB1 is settled.
+
+    ``qbs`` is the team's (ovr, age, drafted_round) list, best first.
+    """
+    if any(rnd is not None and rnd <= _QB_SETTLED_MAX_ROUND for _, _, rnd in qbs):
+        return None
+    if not qbs or qbs[0][1] is None:
+        return _QB_PRIME_AGE
+    age = qbs[0][1]
+    has_heir = any(a is not None and a <= _QB_HEIR_MAX_AGE and ovr >= _QB_HEIR_MIN_OVR
+                   for ovr, a, _ in qbs[1:])
+    return min(age, _QB_PRIME_AGE) if has_heir else age
+
+
+def _has_second_starter_qb(qbs: list[tuple[int, int | None, int | None]]) -> bool:
+    """True if a backup in ``qbs`` (best first) could start in his own right."""
+    return any(ovr >= _QB_SECOND_STARTER_MIN_OVR
+               and age is not None and age <= _QB_SECOND_STARTER_MAX_AGE
+               for ovr, age, _ in qbs[1:])
+
+
 def compute_team_needs(team_name: str, team_index: int,
                        roster: list[dict[str, Any]],
                        position_needs_table: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -135,10 +172,17 @@ def compute_team_needs(team_name: str, team_index: int,
     players than Rank). If that OVR falls within [Roster OVR Min, Roster
     OVR Max] (inclusive), it is a need. TrueWeight is DefaultWeight ±
     random(DefaultWeight * 0.25). Returns rows sorted by TrueWeight desc.
+
+    Rows carrying ``Age Min`` / ``Age Max`` (QB1 only, from the QB1AgeWeights
+    tab) must also match the starter's age, as adjusted by
+    ``_qb1_age_for_needs`` for young heirs and QBs drafted early this year.
+    Their weight is capped at ``_QB_SECOND_STARTER_WEIGHT_CAP`` when the backup
+    is good enough to start, which keeps QB from being a round 1 need.
     """
     # Collect each position's OVRs for this team, sorted descending.
     # Split positions (LT/RT, LG/RG, etc.) are combined into their group.
     by_pos: dict[str, list[int]] = {}
+    qbs: list[tuple[int, int | None, int | None]] = []  # (ovr, age, drafted_round)
     for player in roster:
         if player.get("TeamIndex") != team_index:
             continue
@@ -148,8 +192,16 @@ def compute_team_needs(team_name: str, team_index: int,
             continue
         group = POSITION_GROUPS.get(pos, pos)
         by_pos.setdefault(group, []).append(int(ovr))
+        if group == "QB":
+            age = player.get("Age")
+            qbs.append((int(ovr), int(age) if age is not None else None,
+                        player.get("DraftedRound")))
     for pos in by_pos:
         by_pos[pos].sort(reverse=True)
+    # Best first; the younger QB counts as the starter on an OVR tie.
+    qbs.sort(key=lambda q: (-q[0], q[1] if q[1] is not None else 99))
+    qb1_age = _qb1_age_for_needs(qbs)
+    second_starter = _has_second_starter_qb(qbs)
 
     needs: list[dict[str, Any]] = []
     for row in position_needs_table:
@@ -163,7 +215,12 @@ def compute_team_needs(team_name: str, team_index: int,
         ovr_max = row.get("Roster OVR Max") or 0
         if not (ovr_min <= player_ovr <= ovr_max):
             continue
+        if row.get("Age Min") is not None and (
+                qb1_age is None or not (row["Age Min"] <= qb1_age <= row["Age Max"])):
+            continue
         weight = float(row.get("TrueWeight") or row.get("DefaultWeight") or 0)
+        if row.get("Age Min") is not None and second_starter:
+            weight = min(weight, _QB_SECOND_STARTER_WEIGHT_CAP)
         needs.append({
             "position": pos,
             "label": row.get("Need Label"),
@@ -367,6 +424,10 @@ _FUTURE_PICK_GATE_UP_PREMIUM: float = 0.025   # future R1/R2 base gate; boosted 
 _FUTURE_PICK_GATE_BONUS: dict[str, float] = {  # added to base when BPA/need is this group
     "QB": 0.475, "WR": 0.125, "OT": 0.125, "EDGE": 0.175, "CB": 0.075,
 }
+# Force QB only: minimum future R1/R2 bonus for every eligible (QB-needy) team.
+# The gate above keys off the team's real BPA, not the QB they're chasing.
+# Teams whose BPA is already an eligible QB keep the larger organic bonus.
+_FORCE_QB_FUTURE_GATE_BONUS: float = 0.20
 _FUTURE_PICK_GATE_UP_LATE: float = 0.15      # future R3+ in trade-up offer
 _FUTURE_PICK_GATE_DOWN: float = 0.25          # future R3+ in trade-down return; only rolls if trade-up team also passed _FUTURE_PICK_GATE_UP_LATE (R1/R2 always blocked)
 
@@ -380,6 +441,15 @@ _MAX_FUTURE_PICKS_PER_SIDE: int = 1
 # still floors at the [0.1%, 50%] clamp. Auto-sim trades and Force QB Trade
 # keep the hard 0.0. See `_trade_up_probability(relax_non_premium=...)`.
 _FORCE_TRADE_TOP5_NON_PREMIUM_FACTOR: float = 0.05
+
+# Multi-first trade-up boost. Applies when a team holds 2+ current-year R1
+# picks AFTER the target pick, so it only ever affects R1 targets and switches
+# off once they use or trade away enough to leave one first. Flat: no extra for 3+.
+#   - WILLINGNESS_MULT scales the trade-up probability.
+#   - SECOND_WEIGHT is the fraction of the second-best first's value added to
+#     the best pick when measuring reach for `_distance_multiplier`.
+_MULTI_FIRST_WILLINGNESS_MULT: float = 1.25
+_MULTI_FIRST_SECOND_WEIGHT: float = 0.50
 
 
 def _roll_trade_threshold(round_1: int, is_trade_up: bool, pick_in_round: int = 1) -> float:
@@ -800,6 +870,9 @@ def _trade_up_probability(state: dict[str, Any], gm: dict[str, Any], target_pick
       6. R1 non-premium position dampener (BPA-based): picks 1-5 → 0.0 hard
          block; picks 6-10 → 0.10×; picks 11-20 → 0.50×; picks 21-32 → 0.75×.
          Premium positions (QB/WR/OT/EDGE/CB) are exempt (1.0×).
+      7. Multi-first boost: a team holding 2+ current-year R1 picks after the
+         target gets `_MULTI_FIRST_WILLINGNESS_MULT`, and part of its second
+         first's value counts toward the distance multiplier (component 3).
     Final result clamped to [0.1%, 50%] — trade-up willingness is the rarer event.
 
     motivation_player_id: when set (Force QB Trade path), bypasses BPA/need
@@ -942,10 +1015,20 @@ def _trade_up_probability(state: dict[str, Any], gm: dict[str, Any], target_pick
         and p.get("year_offset", 0) == 0
         and p.get("overall", 0) > target_overall
     ]
+    first_vals = sorted(
+        (pick_value(p, state["pick_values"])
+         for p in team_eligible_current if p.get("round") == 1),
+        reverse=True,
+    )
+    has_multi_first = len(first_vals) >= 2
+    multi_first_mult = _MULTI_FIRST_WILLINGNESS_MULT if has_multi_first else 1.0
     target_val = pick_value(target_pick, state["pick_values"])
     if team_eligible_current and target_val > 0:
-        high_val = max(pick_value(p, state["pick_values"]) for p in team_eligible_current)
-        value_ratio = high_val / target_val
+        reach_val = max(pick_value(p, state["pick_values"]) for p in team_eligible_current)
+        # Two firsts can be packaged, so credit part of the second one's value.
+        if has_multi_first:
+            reach_val += first_vals[1] * _MULTI_FIRST_SECOND_WEIGHT
+        value_ratio = reach_val / target_val
     else:
         value_ratio = 0.0
     distance_mult = _distance_multiplier(value_ratio)
@@ -969,7 +1052,8 @@ def _trade_up_probability(state: dict[str, Any], gm: dict[str, Any], target_pick
     gm_multiplier = {1: 0.85, 2: 0.925, 3: 1.0, 4: 1.075, 5: 1.15}[trait]
     round_mod = _round_modifier_up(round_1)
     return max(0.001, min(0.50,
-        (bpa_prob + need_prob + qb_need_boost) * gm_multiplier * distance_mult * portfolio_mult * round_mod * non_prem_mult))
+        (bpa_prob + need_prob + qb_need_boost) * gm_multiplier * distance_mult * portfolio_mult
+        * round_mod * non_prem_mult * multi_first_mult))
 
 
 def willing_to_trade_down(state: dict[str, Any], pick: dict[str, Any]) -> bool:
@@ -1361,6 +1445,9 @@ def generate_trade_offers_for_pick(state: dict[str, Any], pick: dict[str, Any],
         _eligible = {n["position"] for n in _needs if win_min < n["weight"] <= win_max}
         _bonus = (_FUTURE_PICK_GATE_BONUS.get(_bpa_grp, 0.0)
                   if _bpa_grp in _eligible else 0.0)
+        # Force QB path: floor the bonus since the team is chasing a QB.
+        if mo_id is not None:
+            _bonus = max(_bonus, _FORCE_QB_FUTURE_GATE_BONUS)
         if random.random() > _FUTURE_PICK_GATE_UP_PREMIUM + _bonus:
             team_picks = [p for p in team_picks
                           if not (p.get("year_offset", 0) > 0 and p.get("round", 99) <= 2)]

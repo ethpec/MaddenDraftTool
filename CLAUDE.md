@@ -120,6 +120,17 @@ Implemented:
   start in `DraftSession._weighted_needs` (DefaultWeight ± 25% random) and
   stays fixed for the draft. Roster updates as players are drafted — see
   section on roster mutation below.
+  **QB1 by age (optional):** if PositionNeeds.xlsx has a `QB1AgeWeights` tab
+  (rating × age grid, blank = no need), `load_position_needs` flattens it into
+  rows with `Age Min` / `Age Max` that replace the QB1 rows in TierNeedLogic.
+  Years without the tab behave as before; QB2 is unaffected. Three succession
+  rules apply to those rows: a QB drafted in rounds 1-2
+  this year clears the QB1 need (via `DraftedRound`, set on the roster entry in
+  `_record_selection`); a backup aged ≤ 25 rated ≥ 70 makes the starter
+  grade as age 25 (`_QB_HEIR_*`, `_QB_PRIME_AGE`); and a backup aged ≤ 33
+  rated ≥ 70 caps the weight at 2.25 (`_QB_SECOND_STARTER_*`), so QB is never
+  a round 1 need but stays open in rounds 2-3. If the R1/R2 need windows in
+  `_round_bucket` change, revisit that cap.
 
 - `sim_pick` — round-aware BPA vs. need decision engine. Each round
   (and each pick sub-range within round 1) has a `(bpa_prob,
@@ -205,7 +216,15 @@ Implemented:
   balanced; Rounds 4-7 bpa 0.75 / need 0.25; QB need boost: R1 only +10 pp
   when QB is the team's top eligible need) × GM `TradeUp` trait multiplier
   (0.75–1.25×) × `_distance_multiplier` × `_portfolio_multiplier` ×
-  `_round_modifier_up`. Clamped to [0.1%, 50%].
+  `_round_modifier_up` × multi-first boost. Clamped to [0.1%, 50%].
+- Multi-first boost (inside `_trade_up_probability`) — a team holding 2+
+  current-year R1 picks *after* the target gets
+  `_MULTI_FIRST_WILLINGNESS_MULT` (1.25×), and
+  `_MULTI_FIRST_SECOND_WEIGHT` (50%) of its second-best first's value is
+  added to its best pick for `_distance_multiplier`. Only ever affects R1
+  targets, turns off once fewer than two firsts remain, and doesn't stack for
+  3+. Applies on every CPU trade-up path (auto-sim, user on the clock, Force
+  Trade, Force QB). M_up is unaffected.
 - `_round_modifier_up(round_1)` — trade-UP round multiplier: R1 1.20×,
   R2 0.55×, R3 0.40×, R4 0.30×, R5 0.25×, R6 0.25×, R7 0.175×. Boosts
   R1 trade-ups (premium slots) and dampens late rounds where teams rarely
@@ -216,12 +235,14 @@ Implemented:
   rounds where trade-downs are very frequent.
 - `_slide_prob_up(current_slot, rank)` — base trade-up probability component
   (caller scales by impact weight). Buckets: ≥ 0.33 → 0.40, ≥ 0.25 → 0.20,
-  ≥ 0.125 → 0.05, ≥ 0 → 0.0, < 0 → −0.25. Negative ratios (target below the
-  player's rank) penalize willingness.
+  ≥ 0.40 → 0.50, ≥ 0.33 → 0.33, ≥ 0.25 → 0.175, ≥ 0.125 → 0.05,
+  ≥ 0 → 0.005, < 0 → 0.0. A player ranked below the target slot contributes
+  nothing to willingness.
 - `_distance_multiplier(value_ratio)` — dampens trade-up willingness based on
   how close the offering team's highest remaining current-year pick is to the
   target *in value* (Jimmy-Johnson chart auto-normalizes across rounds).
-  `value_ratio = team_high_val / target_val`. Caps at 1.0× (no boost), drops
+  `value_ratio = team_high_val / target_val` (plus part of a second first's
+  value for multi-first teams, see above). Caps at 1.0× (no boost), drops
   toward 0.125× as the team gets further from the target. Buckets tuned in
   the function body.
 - `_portfolio_multiplier(share)` — for trade-UP willingness. Scales by the
@@ -254,8 +275,12 @@ Implemented:
       `_FUTURE_PICK_GATE_UP_PREMIUM` (2.5%) base, boosted by
       `_FUTURE_PICK_GATE_BONUS` only when the top board player is *both* a
       premium position group *and* an eligible need in the target round's
-      window (QB +0.475, WR/OT/EDGE +0.125, CB +0.075); R3+ futures gate at
-      `_FUTURE_PICK_GATE_UP_LATE` (15%). Trade-down return: R1/R2 futures
+      window (QB +0.475, EDGE +0.175, WR/OT +0.125, CB +0.075); R3+ futures
+      gate at `_FUTURE_PICK_GATE_UP_LATE` (15%). On the Force QB path
+      (`motivation_overrides` set) the bonus is floored at
+      `_FORCE_QB_FUTURE_GATE_BONUS` (0.20 → 22.5% gate), because the gate
+      keys off the team's real BPA rather than the QB they're chasing;
+      teams whose BPA is already an eligible QB keep the organic 50%. Trade-down return: R1/R2 futures
       always blocked (0%); R3+ gated at `_FUTURE_PICK_GATE_DOWN` (25%), and
       only when the trade-up team is also including a future R3+ pick.
 
@@ -298,6 +323,11 @@ Implemented:
   the current round, then builds `motivation_overrides = {team: top_qb_id}`
   and calls `generate_trade_offers_for_pick` with that dict. `m_down` is
   rolled once and held fixed; trade-up willingness is re-rolled each attempt.
+  Force QB boosts: QB used as motivator for both slide components (+10 pp
+  R1 QB need boost always fires), -2 board-rank bump in `_covet_multiplier`,
+  flat +0.05 on M_up, future R1/R2 gate floored at 22.5% (see
+  `_FORCE_QB_FUTURE_GATE_BONUS`), and the 15-attempt retry loop (the largest
+  effective boost to willingness). `m_down` gets +0.025.
   Returns `{"result": "no_eligible_teams"}`, `{"result": "no_deal", "attempts": N}`,
   or `{"result": "offer", "offer": {...}, "player": {...}, "attempts": N}`.
 - `generate_force_trade_offer(state, pick, max_attempts=15)` — Force Trade
@@ -798,7 +828,9 @@ is fully dynamic.
   thresholds, hot-zone bonuses, `_TRADE_THRESHOLD_TABLE` probabilities,
   `_TRADE_UP_OFFSET` (±0.049, applied as a uniform random offset per offer),
   `_FUTURE_PICK_GATE_UP_PREMIUM` (0.025) / `_FUTURE_PICK_GATE_UP_LATE` (0.15) /
-  `_FUTURE_PICK_GATE_DOWN` (0.25) / `_FUTURE_PICK_GATE_BONUS` position bonuses, and the complexity
+  `_FUTURE_PICK_GATE_DOWN` (0.25) / `_FUTURE_PICK_GATE_BONUS` position bonuses /
+  `_FORCE_QB_FUTURE_GATE_BONUS` (0.20) / `_MULTI_FIRST_WILLINGNESS_MULT` (1.25) /
+  `_MULTI_FIRST_SECOND_WEIGHT` (0.50), and the complexity
   tier weights (0.80/0.10/0.10) are initial guesses; refine via play-testing.
 - Top-5 Force Trade rate — the picks 1-5 OR-semantics relaxation (see
   `generate_force_trade_offer`) fixed overalls 3 and 5. **Overall 1 is still
