@@ -1541,12 +1541,31 @@ async function submitTradeUp() {
 // Holds the last previewed deal so switching tabs doesn't lose it. `overall`
 // pins it to the pick it was generated for — if the draft has moved on, the
 // stale preview is dropped rather than shown. The authoritative copy lives on
-// the session; this is only what's on screen.
-const forceTradeState = { preview: null, overall: null };
+// the session; this is only what's on screen. Force Trade and Force QB Trade
+// share this slot (as they do on the session): `kind` says which tab rolled the
+// deal, so rolling on one tab replaces the other's preview.
+const forceTradeState = { preview: null, overall: null, kind: null };
 
 function clearForceTradePreview() {
   forceTradeState.preview = null;
   forceTradeState.overall = null;
+  forceTradeState.kind = null;
+}
+
+function setForceTradePreview(res, kind) {
+  forceTradeState.preview = res;
+  forceTradeState.overall = state.session?.current_pick?.overall ?? null;
+  forceTradeState.kind = kind;
+}
+
+// Preview HTML for the given tab, or '' when there's no live deal of that kind.
+function currentForcePreviewHtml(kind) {
+  const c = state.session?.current_pick;
+  if (forceTradeState.preview && forceTradeState.overall !== c?.overall) {
+    clearForceTradePreview();
+  }
+  return forceTradeState.preview && forceTradeState.kind === kind
+    ? renderForceTradePreview(forceTradeState.preview) : '';
 }
 
 function renderForceTradeTab(body) {
@@ -1554,9 +1573,6 @@ function renderForceTradeTab(body) {
   if (!c) {
     body.innerHTML = '<div class="text-sm text-slate-400">Draft is complete — no live picks.</div>';
     return;
-  }
-  if (forceTradeState.preview && forceTradeState.overall !== c.overall) {
-    clearForceTradePreview();
   }
   const isUserPick = c.current_team === state.userTeam;
   const pickLabel = `${escapeHtml(c.current_team)} · ${roundPickLabel(c)} · pick #${c.draft_slot ?? c.overall}`;
@@ -1576,9 +1592,7 @@ function renderForceTradeTab(body) {
         ? '<div class="text-sm text-amber-400">Your team is on the clock — use Incoming Offers to manage your pick.</div>'
         : `<button id="force-trade-btn" class="primary-btn mt-1">Force Trade</button>`
       }
-      <div id="force-trade-result">${
-        forceTradeState.preview ? renderForceTradePreview(forceTradeState.preview) : ''
-      }</div>
+      <div id="force-trade-result">${currentForcePreviewHtml('trade')}</div>
     </div>
   `;
   if (!isUserPick) {
@@ -1674,7 +1688,7 @@ function wireForceTradePreviewButtons() {
 }
 
 async function acceptForceTrade() {
-  const res = await api.post('/api/trade/force/accept', {}).catch(() => ({ ok: false }));
+  const res = await api.post('/api/trade/force/accept', { kind: forceTradeState.kind }).catch(() => ({ ok: false }));
   if (!res.ok) {
     toast('Trade failed: ' + (res.error || 'unknown error'));
     return;
@@ -1736,8 +1750,7 @@ async function executeForceTrade() {
     return;
   }
 
-  forceTradeState.preview = res;
-  forceTradeState.overall = state.session?.current_pick?.overall ?? null;
+  setForceTradePreview(res, 'trade');
   resultDiv.innerHTML = renderForceTradePreview(res);
   wireForceTradePreviewButtons();
 }
@@ -1762,17 +1775,19 @@ function renderForceQbTab(body) {
         Forces the on-clock team to trade this pick to a QB-needy CPU team.
         Eligible teams must have a QB need that qualifies for the current
         round. The acquiring team will draft their highest-ranked QB.
-        The engine retries up to 15 times if no deal is reached immediately.
+        Nothing is applied until you accept, so you can decline and roll a new
+        deal as many times as you like.
       </div>
       ${isUserPick
         ? '<div class="text-sm text-amber-400">Your team is on the clock — use the Incoming Offers or manual trade to manage your pick.</div>'
         : `<button id="force-qb-btn" class="primary-btn mt-1">Force QB Trade</button>`
       }
-      <div id="force-qb-result"></div>
+      <div id="force-qb-result">${currentForcePreviewHtml('qb')}</div>
     </div>
   `;
   if (!isUserPick) {
     document.getElementById('force-qb-btn')?.addEventListener('click', executeForceQbTrade);
+    wireForceTradePreviewButtons();
   }
 }
 
@@ -1783,6 +1798,7 @@ async function executeForceQbTrade() {
   btn.disabled = true;
   btn.textContent = 'Working…';
   resultDiv.innerHTML = '';
+  clearForceTradePreview();
 
   const res = await api.post('/api/trade/force-qb', {}).catch(() => ({ ok: false }));
 
@@ -1809,17 +1825,9 @@ async function executeForceQbTrade() {
     return;
   }
 
-  // trade_completed — close the Trade Hub and show the standard trade modal
-  await reloadSessionAndRender();
-  document.getElementById('modal-root').classList.remove(
-    'trade-hub-modal', 'big-board-modal-open', 'full-board-modal',
-    'picker-modal', 'player-modal', 'trade-history-modal', 'rosters-modal',
-    'gm-info-modal', 'sim-report-modal'
-  );
-  showTradeModal(res.trade, {
-    selected_player_id: res.player.player_id,
-    selected_player_name: res.player.name,
-  });
+  setForceTradePreview(res, 'qb');
+  resultDiv.innerHTML = renderForceTradePreview(res);
+  wireForceTradePreviewButtons();
 }
 
 // ---------- Two-Team (manual) trade form ----------
