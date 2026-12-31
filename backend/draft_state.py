@@ -1157,6 +1157,9 @@ class DraftSession:
             if team_index is not None:
                 roster_entry["TeamIndex"] = team_index
                 roster_entry["ContractStatus"] = "Signed"
+                # Lets compute_team_needs tell a new early-round QB apart from
+                # QBs who were already on the roster.
+                roster_entry["DraftedRound"] = pick.round_1
                 boost = _ROOKIE_OVR_BOOST.get(pick.round_1, 0)
                 if boost and roster_entry.get("OverallRating") is not None:
                     roster_entry["OverallRating"] = int(roster_entry["OverallRating"]) + boost

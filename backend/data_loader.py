@@ -482,9 +482,55 @@ def load_gm_info(folder: Path) -> list[dict[str, Any]]:
 
 
 def load_position_needs(folder: Path) -> list[dict[str, Any]]:
-    """Load PositionNeeds.xlsx (TierNeedLogic sheet)."""
-    headers, rows = _read_sheet(folder / "PositionNeeds.xlsx", "TierNeedLogic")
-    return _rows_to_dicts(headers, rows)
+    """Load PositionNeeds.xlsx (TierNeedLogic sheet).
+
+    When the workbook also has a ``QB1AgeWeights`` tab, its rating x age grid
+    replaces the QB1 rows from TierNeedLogic. Each non-blank grid cell becomes
+    a normal need row plus ``Age Min`` / ``Age Max`` keys. Workbooks without
+    the tab load exactly as before.
+    """
+    path = folder / "PositionNeeds.xlsx"
+    headers, rows = _read_sheet(path, "TierNeedLogic")
+    needs = _rows_to_dicts(headers, rows)
+    qb1_rows = _load_qb1_age_weights(path)
+    if not qb1_rows:
+        return needs
+    return qb1_rows + [r for r in needs
+                       if not (r.get("Position") == "QB" and r.get("Rank") == 1)]
+
+
+def _load_qb1_age_weights(path: Path) -> list[dict[str, Any]]:
+    """Flatten the ``QB1AgeWeights`` grid into need rows ([] if no such tab).
+
+    Layout: row 2 = Age Min and row 3 = Age Max (column C onward); rows 4+ =
+    Roster OVR Min, Roster OVR Max, then one weight per age column. The grid
+    ends at the first blank cell in column A / row 2. Blank weight = no need.
+    """
+    wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
+    try:
+        if "QB1AgeWeights" not in wb.sheetnames:
+            return []
+        grid = list(wb["QB1AgeWeights"].iter_rows(values_only=True))
+    finally:
+        wb.close()
+    if len(grid) < 4:
+        return []
+    out: list[dict[str, Any]] = []
+    for row in grid[3:]:
+        if row[0] is None:
+            break
+        for col in range(2, len(row)):
+            if grid[1][col] is None:
+                break
+            if not row[col]:
+                continue
+            out.append({
+                "Position": "QB", "Rank": 1, "Need Label": "QB1",
+                "DefaultWeight": float(row[col]),
+                "Roster OVR Min": row[0], "Roster OVR Max": row[1],
+                "Age Min": grid[1][col], "Age Max": grid[2][col],
+            })
+    return out
 
 
 def load_draft_pick_value(folder: Path) -> dict[str, Any]:
