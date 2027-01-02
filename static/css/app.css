@@ -866,8 +866,9 @@
   margin-top: 12px;
 }
 /* Big Board table: header row + scrollable body. Columns are:
-   rank | name | HT | WT | OffField | <N attrs> | action
-   The N is set via --bbm-attr-cols on the table element. */
+   rank | name | FAV | HT | WT | Type | OffField | <N attrs> | action
+   The N attr tracks are set via --bbm-attr-cols on the table element
+   (unset when a position has no graded attributes). */
 .bbm-table {
   flex: 1;
   overflow: auto;
@@ -875,7 +876,7 @@
   border-radius: 8px;
   background: #0b0e15;
 }
-/* rank | name | HT | WT | OffField | <N attr cols> | action.
+/* rank | name | FAV | HT | WT | Type | OffField | <N attr cols> | action.
    Modal is 96vw, so on a 1080p screen we have ~1843px to fill. Name
    column flexes to soak up leftover space when attr count is low (e.g.
    ALL view); attr cells are wide enough to read at a glance. */
@@ -887,11 +888,18 @@
     38px
     52px
     44px
+    104px
     52px
-    repeat(var(--bbm-attr-cols, 0), 50px)
+    var(--bbm-attr-cols, )
+    var(--bbm-gunner-col, )
     80px;
   align-items: stretch;
 }
+/* Gunner column: only on the RB / WR / CB / SS / FS views. */
+.bbm-table.has-gunner { --bbm-gunner-col: 66px; }
+.bbm-td-plain.bbm-gunner-ace { color: #60a5fa; font-weight: 700; }
+.bbm-td-plain.bbm-gunner-can { color: #4ade80; }
+.bbm-td-plain.bbm-gunner-no { color: #64748b; }
 .bbm-td-fav {
   display: flex;
   align-items: center;
@@ -1143,6 +1151,11 @@
 }
 .bbm-td-attr.active-col { background: rgba(240,176,32,0.06); }
 .bbm-td-plain { color: #cbd5e1; font-weight: 600; font-size: 12px; }
+.bbm-td-type {
+  font-family: inherit;
+  text-align: center;
+  line-height: 1.2;
+}
 .bbm-td-action { padding: 6px 4px; }
 .bbm-rank-alt {
   display: block;
