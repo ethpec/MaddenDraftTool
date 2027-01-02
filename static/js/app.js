@@ -2865,9 +2865,19 @@ function parseHeight(h) {
   return parseInt(m[1], 10) * 12 + parseInt(m[2], 10);
 }
 
+// "QB_FieldGeneral" -> "Field General". The position prefix is dropped
+// because the position is already shown under the player's name.
+function playerTypeLabel(type) {
+  if (!type) return null;
+  const name = String(type).replace(/^[A-Z]+_/, '');
+  if (name === 'MantoMan') return 'Man to Man';
+  if (name === 'SmallerSpeedRusher') return 'Speed Rusher';
+  return name.replace(/([a-z])([A-Z])/g, '$1 $2');
+}
+
 const bigBoardState = {
   position: 'ALL',          // 'ALL' | one of POSITION_ORDER
-  sortBy: 'consensus',      // 'consensus' | 'team' | 'name' | 'height' | 'weight' | 'attr:<KEY>'
+  sortBy: 'consensus',      // 'consensus' | 'team' | 'name' | 'height' | 'weight' | 'type' | 'gunner' | 'attr:<KEY>'
   showDrafted: false,
   userTeamBoard: [],        // cached big board for the user's team
   favorites: new Set(),     // player_ids the user has starred
@@ -2882,6 +2892,11 @@ const bigBoardState = {
 // Columns shown in the ALL view: universal physical attributes graded
 // on essentially every position. Star is shown when available.
 const ALL_VIEW_ATTRS = ['SPD','ACC','AGI','STR','AWR','COD','JMP','INJ','STA'];
+
+// Position views that get the Gunner column (last, after the ratings).
+const GUNNER_VIEWS = new Set(['RB', 'WR', 'CB', 'SS', 'FS']);
+const GUNNER_RANK = { 'ACE': 3, 'Can Do': 2, 'No': 1 };
+const GUNNER_CLASS = { 'ACE': 'bbm-gunner-ace', 'Can Do': 'bbm-gunner-can', 'No': 'bbm-gunner-no' };
 
 // Attribute columns for the current view. ALL returns ALL_VIEW_ATTRS;
 // a specific position returns ATTR_PRIORITY[group] plus any extra attrs
@@ -2964,6 +2979,8 @@ async function openBigBoardModal() {
       if (bigBoardState.sortBy.startsWith('attr:')) {
         const key = bigBoardState.sortBy.slice(5);
         if (!currentAttrColumns().includes(key)) bigBoardState.sortBy = 'consensus';
+      } else if (bigBoardState.sortBy === 'gunner' && !GUNNER_VIEWS.has(bigBoardState.position)) {
+        bigBoardState.sortBy = 'consensus';
       }
       // Drop any attribute filters that no longer apply to the visible
       // column set — they'd be active-but-invisible otherwise.
@@ -3067,6 +3084,17 @@ function renderBigBoardList() {
       if (br !== ar) return br - ar;
       return (a.rank ?? 9999) - (b.rank ?? 9999);
     });
+  } else if (sortBy === 'gunner') {
+    players.sort((a, b) =>
+      (GUNNER_RANK[b.gunner] ?? 0) - (GUNNER_RANK[a.gunner] ?? 0) ||
+      (a.rank ?? 9999) - (b.rank ?? 9999));
+  } else if (sortBy === 'type') {
+    players.sort((a, b) => {
+      const at = playerTypeLabel(a.player_type);
+      const bt = playerTypeLabel(b.player_type);
+      if (!at !== !bt) return at ? -1 : 1;
+      return (at || '').localeCompare(bt || '') || (a.rank ?? 9999) - (b.rank ?? 9999);
+    });
   } else if (sortBy === 'fav') {
     players.sort((a, b) => {
       const af = bigBoardState.favorites.has(a.player_id) ? 0 : 1;
@@ -3099,10 +3127,11 @@ function renderBigBoardList() {
     `${players.length} player${players.length === 1 ? '' : 's'}` +
     (bigBoardState.showDrafted ? ' (incl. drafted)' : ' available');
 
-  // Columns: # (rank), Player, HT, WT, then attribute columns. Each cell
+  // Columns: # (rank), Player, FAV, HT, WT, Type, OffField, then attribute columns. Each cell
   // is a flex container with: sort button on the left, optional filter
   // icon on the right. Filtered cols show a "≥X" badge.
   const attrCols = currentAttrColumns();
+  const showGunner = GUNNER_VIEWS.has(bigBoardState.position);
   invalidateAttrKindCache();  // publicBoard rarely changes but be safe
   // `filters` already in scope from the filter pass above.
   // Build one header cell. `filterKey` null means no filter trigger.
@@ -3129,8 +3158,10 @@ function renderBigBoardList() {
       ${favHeader}
       ${headerCol('height', 'HT', 'bbm-th-attr', 'height')}
       ${headerCol('weight', 'WT', 'bbm-th-attr', 'weight')}
+      ${headerCol('type', 'Type', 'bbm-th-attr', null)}
       ${headerCol('offfield', 'OffField', 'bbm-th-attr', null)}
       ${attrCols.map(a => headerCol('attr:' + a, a, 'bbm-th-attr', 'attr:' + a)).join('')}
+      ${showGunner ? headerCol('gunner', 'Gunner', 'bbm-th-attr', null) : ''}
       <div class="bbm-th-action"></div>
     </div>
   `;
@@ -3165,6 +3196,7 @@ function renderBigBoardList() {
     </div>`;
     const heightCell = plainCell(p.height, sortBy === 'height');
     const weightCell = plainCell(p.weight, sortBy === 'weight');
+    const typeCell = `<div class="bbm-td bbm-td-attr bbm-td-plain bbm-td-type${sortBy === 'type' ? ' active-col' : ''}">${escapeHtml(playerTypeLabel(p.player_type) ?? '—')}</div>`;
     const offFieldCell = (() => {
       const pr = p.personality_rating;
       const isActive = sortBy === 'offfield';
@@ -3176,6 +3208,9 @@ function renderBigBoardList() {
       return `<div class="${cellCls.join(' ')}">${label}</div>`;
     })();
     const attrCells = attrCols.map(a => cell(p.attributes?.[a], sortBy === 'attr:' + a)).join('');
+    const gunnerCell = showGunner
+      ? `<div class="bbm-td bbm-td-attr bbm-td-plain ${GUNNER_CLASS[p.gunner] || ''}${sortBy === 'gunner' ? ' active-col' : ''}">${escapeHtml(p.gunner ?? '—')}</div>`
+      : '';
     return `
       <div class="${cls.join(' ')}" data-bb-player="${escapeHtml(p.player_id)}">
         <div class="bbm-td bbm-td-rank">#${primary ?? '—'}${secondary != null ? `<span class="bbm-rank-alt">${sortBy === 'team' ? 'c' : 't'}${secondary}</span>` : ''}</div>
@@ -3189,8 +3224,10 @@ function renderBigBoardList() {
         ${favCell}
         ${heightCell}
         ${weightCell}
+        ${typeCell}
         ${offFieldCell}
         ${attrCells}
+        ${gunnerCell}
         <div class="bbm-td bbm-td-action">${action}</div>
       </div>
     `;
@@ -3200,9 +3237,12 @@ function renderBigBoardList() {
   document.getElementById('bb-filters').innerHTML = filterPillsHtml;
 
   // Set column count on the table so header + rows share the same grid
-  // template via CSS custom property (1 rank + 1 name + 1 HT + 1 WT + 1 OffField + N attrs + 1 action).
+  // template via CSS custom property (1 rank + 1 name + 1 FAV + 1 HT + 1 WT + 1 Type + 1 OffField + N attrs + optional Gunner + 1 action).
   const tableEl = document.getElementById('bb-table');
-  tableEl.style.setProperty('--bbm-attr-cols', attrCols.length);
+  // FB has no graded attributes, and repeat(0, ...) is invalid CSS that would
+  // drop the whole grid, so leave the property unset in that case.
+  tableEl.style.setProperty('--bbm-attr-cols', attrCols.length ? `repeat(${attrCols.length}, 50px)` : '');
+  tableEl.classList.toggle('has-gunner', showGunner);
   tableEl.innerHTML = headerHtml + (bodyHtml || '<div class="text-sm text-slate-500 p-6 text-center">No players match.</div>');
 
   tableEl.querySelectorAll('[data-bb-sort]').forEach(th => {

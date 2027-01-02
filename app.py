@@ -175,6 +175,8 @@ def _public_big_board(session: DraftSession) -> list[dict[str, Any]]:
             "college_logo": p.get("college_logo"),
             "position": p.get("position"),
             "development_trait": p.get("development_trait"),
+            "player_type": p.get("player_type"),
+            "gunner": p.get("gunner"),
             "has_grades": "grades" in p,
             "star": grades.get("star"),
             "height": grades.get("height"),

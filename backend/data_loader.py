@@ -54,7 +54,14 @@ PLAYER_COLUMNS_OF_INTEREST: tuple[str, ...] = (
     "PLYR_PORTRAIT",
     "TraitDevelopment",
     "PersonalityRating",
+    "PlayerType",
+    "OriginalPlayActionRating",
 )
+
+# MaddenTools stores a player's gunner rating in OriginalPlayActionRating for
+# these positions. The Big Board shows a label, never the number.
+GUNNER_POSITIONS: frozenset[str] = frozenset({"HB", "WR", "CB", "FS", "SS"})
+GUNNER_TIERS: tuple[tuple[int, str], ...] = ((70, "ACE"), (60, "Can Do"), (0, "No"))
 
 
 def slugify(name: str) -> str:
@@ -677,6 +684,17 @@ def load_colleges(folder: Path) -> Any:
         return json.load(f)
 
 
+def gunner_label(position: str | None, rating: Any) -> str | None:
+    """Return "ACE" / "Can Do" / "No", or None if not applicable or unknown."""
+    if position not in GUNNER_POSITIONS:
+        return None
+    try:
+        value = float(rating)
+    except (TypeError, ValueError):
+        return None
+    return next((label for floor, label in GUNNER_TIERS if value >= floor), None)
+
+
 def load_all(year: str | int | None) -> dict[str, Any]:
     """Top-level entry point. Returns a single dict with every parsed source.
 
@@ -727,6 +745,9 @@ def load_all(year: str | int | None) -> dict[str, Any]:
             p["ovr"] = match.get("OverallRating")
             p["development_trait"] = match.get("TraitDevelopment")
             p["PersonalityRating"] = match.get("PersonalityRating")
+            p["player_type"] = match.get("PlayerType")
+            p["gunner"] = gunner_label(match.get("Position"),
+                                       match.get("OriginalPlayActionRating"))
             ptr = match.get("player_table_row")
             if ptr is not None and ptr in combine_data:
                 p["combine_data"] = combine_data[ptr]

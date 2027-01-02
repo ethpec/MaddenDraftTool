@@ -766,7 +766,12 @@ Madden code in their subtitle (e.g. `LE · Alabama`).
 - **Big Board modal**: header row with on-clock info + sort toggle +
   show-drafted checkbox + search; horizontal position pill bar
   (`POSITION_ORDER`); scrollable list of players. Sort by Consensus
-  (default) or My Team. Show drafted defaults off.
+  (default) or My Team. Show drafted defaults off. The Type column
+  (right of WT) is the archetype from `Player.xlsx` `PlayerType`,
+  formatted by `playerTypeLabel`. The RB / WR / CB / SS / FS views end
+  with a Gunner column: `data_loader.gunner_label` turns
+  `OriginalPlayActionRating` into ACE (70+), Can Do (60-69) or No.
+  Display only; it doesn't affect CPU picks.
 
 ## API surface (current)
 
